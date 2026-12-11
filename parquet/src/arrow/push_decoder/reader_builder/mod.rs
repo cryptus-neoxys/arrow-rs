@@ -354,7 +354,9 @@ impl RowGroupReaderBuilder {
                 "Internal Error: next_row_group called while still reading a row group. Expected Finished state, got {state:?}"
             )));
         }
-        let plan_builder = ReadPlanBuilder::new(self.batch_size)
+        // Readers reserve buffers for a whole batch, and a batch holds no more rows than its row
+        // group. An empty row group keeps a batch size of one, since the cache divides by it.
+        let plan_builder = ReadPlanBuilder::new(self.batch_size.min(row_count.max(1)))
             .with_selection(selection)
             .with_row_selection_policy(self.row_selection_policy);
 
@@ -447,7 +449,7 @@ impl RowGroupReaderBuilder {
                 let cache_info = CacheInfo::new(
                     cache_projection,
                     Arc::new(RwLock::new(RowGroupCache::new(
-                        self.batch_size,
+                        row_group_info.plan_builder.batch_size(),
                         self.max_predicate_cache_size,
                     ))),
                 );
@@ -492,7 +494,7 @@ impl RowGroupReaderBuilder {
                 let data_request = DataRequestBuilder::new(
                     row_group_idx,
                     row_count,
-                    self.batch_size,
+                    plan_builder.batch_size(),
                     &self.metadata,
                     fetch.projection, // use the predicate's projection
                 )
@@ -557,7 +559,7 @@ impl RowGroupReaderBuilder {
                 let cache_options = filter_info.cache_builder().producer();
 
                 let array_reader = ArrayReaderBuilder::new(&row_group, &self.metrics)
-                    .with_batch_size(self.batch_size)
+                    .with_batch_size(plan_builder.batch_size())
                     .with_cache_options(Some(&cache_options))
                     .with_parquet_metadata(&self.metadata)
                     .build_array_reader(self.fields.as_deref(), predicate.projection())?;
@@ -664,7 +666,7 @@ impl RowGroupReaderBuilder {
                 let data_request = DataRequestBuilder::new(
                     row_group_idx,
                     row_count,
-                    self.batch_size,
+                    plan_builder.batch_size(),
                     &self.metadata,
                     fetch.projection,
                 )
@@ -735,7 +737,7 @@ impl RowGroupReaderBuilder {
 
                 // if we have any cached results, connect them up
                 let array_reader_builder = ArrayReaderBuilder::new(&row_group, &self.metrics)
-                    .with_batch_size(self.batch_size)
+                    .with_batch_size(plan.batch_size())
                     .with_parquet_metadata(&self.metadata);
                 let array_reader = if let Some(cache_info) = cache_info.as_ref() {
                     let cache_options: CacheOptions = cache_info.builder().consumer();
@@ -992,8 +994,12 @@ mod tests {
                 .collect(),
             unencoded_byte_array_data_bytes: None,
         };
-        page_index.put_offset_index(column(&[0, 4, 8]), 0, 0);
-        page_index.put_offset_index(column(&[0, 6, 10]), 0, 1);
+        page_index
+            .try_put_offset_index(column(&[0, 4, 8]), 0, 0)
+            .unwrap();
+        page_index
+            .try_put_offset_index(column(&[0, 6, 10]), 0, 1)
+            .unwrap();
         let page_index: Option<Arc<dyn PageIndexProvider>> = Some(Arc::new(page_index.build()));
         let page_index = RowGroupPageIndex::new(0, page_index);
         let selection = RowSelection::from(vec![
@@ -1061,22 +1067,24 @@ mod tests {
     #[test]
     fn test_auto_keeps_mask_when_page_pruning_skips_pages() {
         let mut page_index = PageIndexBuilder::new(1, 1);
-        page_index.put_offset_index(
-            OffsetIndexMetaData {
-                page_locations: [0, 2, 4, 6, 8, 10]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, first_row_index)| PageLocation {
-                        offset: (idx * 10) as i64,
-                        compressed_page_size: 10,
-                        first_row_index,
-                    })
-                    .collect(),
-                unencoded_byte_array_data_bytes: None,
-            },
-            0,
-            0,
-        );
+        page_index
+            .try_put_offset_index(
+                OffsetIndexMetaData {
+                    page_locations: [0, 2, 4, 6, 8, 10]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, first_row_index)| PageLocation {
+                            offset: (idx * 10) as i64,
+                            compressed_page_size: 10,
+                            first_row_index,
+                        })
+                        .collect(),
+                    unencoded_byte_array_data_bytes: None,
+                },
+                0,
+                0,
+            )
+            .unwrap();
         let page_index: Option<Arc<dyn PageIndexProvider>> = Some(Arc::new(page_index.build()));
         let page_index = RowGroupPageIndex::new(0, page_index);
         let selection = RowSelection::from(vec![
